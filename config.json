@@ -1,0 +1,25 @@
+{
+  "gas_url": "1Okhq_WBvKANTeVh7dbw1s_2nNZE3mN87CadF__3uU4w",
+  "scanner_vid": "0C2E",
+  "scanner_pid": "1181",
+  "operators": [
+    "TEAM A",
+    "TEAM B",
+    "TEAM C",
+    "TEAM D",
+    "TEAM E",
+    "TEAM F",
+    "TEAM G",
+    "TEAM H",
+    "TEAM I",
+    "TEAM J"
+  ],
+  "locations": [
+    "倉庫A",
+    "倉庫B",
+    "検品エリア"
+  ],
+  "last_operator": "TEAM C",
+  "last_location": "倉庫A",
+  "request_timeout_sec": 30
+}

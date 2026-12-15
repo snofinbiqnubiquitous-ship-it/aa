@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Build / Packaging
+build/
+dist/
+*.spec
+*.zip
+
+# Runtime / Inventory data
+在庫.xlsx
+在庫.xls
+pending_scans.json
+sent_history.csv
