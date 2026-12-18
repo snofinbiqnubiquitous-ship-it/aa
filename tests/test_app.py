@@ -399,6 +399,45 @@ class TestInventoryLoader(unittest.TestCase):
         self.assertEqual([c.full_value for c in other_children[0].children], ["AA-01"])
         self.assertEqual(other_children[1].full_value, "検品エリア")
 
+    def test_send_batches_and_restore_from_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            pending = tmp_dir / "pending.json"
+            history = tmp_dir / "history.csv"
+            send_log = tmp_dir / "send_batches.json"
+            store = ScanStore(pending, history, send_log)
+
+            _, r1, _ = store.add_scan("ITEM-001", "佐藤", "倉庫A", scanned_at="2026-12-18 10:00:00")
+            _, r2, _ = store.add_scan("ITEM-002", "佐藤", "倉庫A", scanned_at="2026-12-18 10:00:05")
+            assert r1 is not None and r2 is not None
+            snapshot = [r1, r2]
+
+            # バックグラウンド送信中に新しいスキャンを追加
+            store.add_scan("ITEM-003", "佐藤", "倉庫A", scanned_at="2026-12-18 10:00:10")
+
+            # 送信完了時: スナップショット分のみ自動削除され、ITEM-003 は残る
+            store.append_history_csv(snapshot, "2026-12-18 10:00:12")
+            store.append_send_batch("success", "2件送信", snapshot, "2026-12-18 10:00:12")
+            removed = store.remove_exact_records(snapshot)
+            self.assertEqual(removed, 2)
+            self.assertEqual([r.barcode for r in store.records], ["ITEM-003"])
+
+            # 失敗バッチ記録
+            store.append_send_batch("failed", "タイムアウト", [r1], "2026-12-18 10:01:00")
+            batches = store.load_send_batches()
+            self.assertEqual(len(batches), 2)
+            self.assertEqual(batches[0].status, "failed")
+            self.assertEqual(batches[1].status, "success")
+
+            # 送信リストから復旧（ITEM-001, ITEM-002 が復旧、既に存在する ITEM-003 は重複スキップ）
+            restored, skipped = store.restore_records(batches[1].records + store.records)
+            self.assertEqual(restored, 2)
+            self.assertEqual(skipped, 1)
+            self.assertEqual(
+                {r.barcode for r in store.records},
+                {"ITEM-001", "ITEM-002", "ITEM-003"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,7 @@ from storage_and_sync import (
     BrowserGasSender,
     ScanRecord,
     ScanStore,
+    SendBatchRecord,
     load_config,
     normalize_barcode,
     save_config,
@@ -36,6 +37,7 @@ BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False
 CONFIG_PATH = BASE_DIR / "config.json"
 PENDING_PATH = BASE_DIR / "pending_scans.json"
 HISTORY_CSV_PATH = BASE_DIR / "sent_history.csv"
+SEND_LOG_PATH = BASE_DIR / "send_batches.json"
 
 POLL_INTERVAL_MS = 1500
 AUTO_SUBMIT_DELAY_MS = 200
@@ -167,6 +169,205 @@ class SettingsDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class SendHistoryRestoreDialog(ctk.CTkToplevel):
+    """送信履歴（成功・失敗・中止）から未送信リストへデータを復旧するダイアログ。"""
+
+    STATUS_LABELS = {
+        "success": "成功",
+        "failed": "失敗",
+        "cancelled": "中止",
+    }
+
+    def __init__(self, parent: BarcodeScannerApp, batches: list[SendBatchRecord]) -> None:
+        super().__init__(parent)
+        self.app = parent
+        self.batches = batches
+        self.title("送信リストから復旧")
+        self.geometry("760x520")
+        self.minsize(640, 420)
+        self.transient(parent)
+        self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(3, weight=2)
+
+        ctk.CTkLabel(
+            self,
+            text="送信履歴バッチ一覧（失敗・再送したい送信分を選択して復旧できます）",
+            anchor="w",
+            font=("Yu Gothic UI", 13, "bold"),
+        ).grid(row=0, column=0, padx=16, pady=(12, 4), sticky="ew")
+
+        batch_frame = ctk.CTkFrame(self, corner_radius=6)
+        batch_frame.grid(row=1, column=0, padx=16, pady=(0, 8), sticky="nsew")
+        batch_frame.grid_columnconfigure(0, weight=1)
+        batch_frame.grid_rowconfigure(0, weight=1)
+
+        self.batch_tree = ttk.Treeview(
+            batch_frame,
+            columns=("attempted_at", "status", "count", "message"),
+            show="headings",
+            style="Scan.Treeview",
+            selectmode="browse",
+        )
+        self.batch_tree.heading("attempted_at", text="送信日時")
+        self.batch_tree.heading("status", text="状態")
+        self.batch_tree.heading("count", text="件数")
+        self.batch_tree.heading("message", text="結果メッセージ")
+        self.batch_tree.column("attempted_at", width=150, anchor="center", stretch=False)
+        self.batch_tree.column("status", width=64, anchor="center", stretch=False)
+        self.batch_tree.column("count", width=60, anchor="center", stretch=False)
+        self.batch_tree.column("message", width=360, anchor="w", stretch=True)
+
+        batch_scroll = ttk.Scrollbar(batch_frame, orient="vertical", command=self.batch_tree.yview)
+        self.batch_tree.configure(yscrollcommand=batch_scroll.set)
+        self.batch_tree.grid(row=0, column=0, padx=(8, 0), pady=8, sticky="nsew")
+        batch_scroll.grid(row=0, column=1, padx=(0, 8), pady=8, sticky="ns")
+        self.batch_tree.bind("<<TreeviewSelect>>", self._on_batch_select)
+
+        ctk.CTkLabel(
+            self,
+            text="選択した送信分の詳細データ",
+            anchor="w",
+            font=("Yu Gothic UI", 12, "bold"),
+        ).grid(row=2, column=0, padx=16, pady=(4, 4), sticky="ew")
+
+        detail_frame = ctk.CTkFrame(self, corner_radius=6)
+        detail_frame.grid(row=3, column=0, padx=16, pady=(0, 10), sticky="nsew")
+        detail_frame.grid_columnconfigure(0, weight=1)
+        detail_frame.grid_rowconfigure(0, weight=1)
+
+        self.detail_tree = ttk.Treeview(
+            detail_frame,
+            columns=("scanned_at", "barcode", "operator", "location", "inventory_location", "memo"),
+            show="headings",
+            style="Scan.Treeview",
+            selectmode="extended",
+        )
+        self.detail_tree.heading("scanned_at", text="読み取り日時")
+        self.detail_tree.heading("barcode", text="バーコード")
+        self.detail_tree.heading("operator", text="担当者")
+        self.detail_tree.heading("location", text="ロケーション")
+        self.detail_tree.heading("inventory_location", text="在庫場所(G列)")
+        self.detail_tree.heading("memo", text="メモ")
+        self.detail_tree.column("scanned_at", width=130, anchor="center", stretch=False)
+        self.detail_tree.column("barcode", width=140, anchor="w", stretch=True)
+        self.detail_tree.column("operator", width=78, anchor="w", stretch=False)
+        self.detail_tree.column("location", width=90, anchor="w", stretch=False)
+        self.detail_tree.column("inventory_location", width=95, anchor="w", stretch=False)
+        self.detail_tree.column("memo", width=120, anchor="w", stretch=True)
+
+        detail_scroll = ttk.Scrollbar(detail_frame, orient="vertical", command=self.detail_tree.yview)
+        self.detail_tree.configure(yscrollcommand=detail_scroll.set)
+        self.detail_tree.grid(row=0, column=0, padx=(8, 0), pady=8, sticky="nsew")
+        detail_scroll.grid(row=0, column=1, padx=(0, 8), pady=8, sticky="ns")
+
+        btn_row = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row.grid(row=4, column=0, padx=16, pady=(0, 14), sticky="ew")
+
+        ctk.CTkButton(
+            btn_row,
+            text="閉じる",
+            width=96,
+            fg_color="#64748B",
+            hover_color="#475569",
+            command=self._close,
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            btn_row,
+            text="選択行のみ復旧",
+            width=140,
+            fg_color="#0284C7",
+            hover_color="#0369A1",
+            command=self._restore_selected_rows,
+        ).pack(side="right", padx=(8, 0))
+
+        ctk.CTkButton(
+            btn_row,
+            text="この送信分をすべて復旧",
+            width=180,
+            fg_color="#16A34A",
+            hover_color="#15803D",
+            command=self._restore_entire_batch,
+        ).pack(side="right")
+
+        for idx, b in enumerate(self.batches):
+            st_text = self.STATUS_LABELS.get(b.status, b.status)
+            self.batch_tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(b.attempted_at, st_text, f"{len(b.records)}件", b.message),
+            )
+
+        if self.batches:
+            self.batch_tree.selection_set("0")
+            self._populate_detail(self.batches[0])
+
+    def _get_selected_batch(self) -> SendBatchRecord | None:
+        sel = self.batch_tree.selection()
+        if not sel:
+            return None
+        try:
+            idx = int(sel[0])
+            return self.batches[idx]
+        except (ValueError, IndexError):
+            return None
+
+    def _on_batch_select(self, _event: object = None) -> None:
+        batch = self._get_selected_batch()
+        if batch is not None:
+            self._populate_detail(batch)
+
+    def _populate_detail(self, batch: SendBatchRecord) -> None:
+        self.detail_tree.delete(*self.detail_tree.get_children())
+        for idx, rec in enumerate(batch.records):
+            self.detail_tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(
+                    rec.scanned_at,
+                    rec.barcode,
+                    rec.operator,
+                    rec.location,
+                    rec.inventory_location,
+                    rec.memo,
+                ),
+            )
+
+    def _restore_entire_batch(self) -> None:
+        batch = self._get_selected_batch()
+        if batch is None:
+            return
+        self.app.restore_from_history(batch.records)
+        self._close()
+
+    def _restore_selected_rows(self) -> None:
+        batch = self._get_selected_batch()
+        if batch is None:
+            return
+        sel = self.detail_tree.selection()
+        if not sel:
+            return
+        selected_records: list[ScanRecord] = []
+        for item_id in sel:
+            try:
+                selected_records.append(batch.records[int(item_id)])
+            except (ValueError, IndexError):
+                continue
+        if selected_records:
+            self.app.restore_from_history(selected_records)
+            self._close()
+
+    def _close(self) -> None:
+        self.destroy()
+        self.app._focus_scan_entry()
+
+
 class BarcodeScannerApp(ctk.CTk):
     """メインウィンドウ。"""
 
@@ -180,14 +381,13 @@ class BarcodeScannerApp(ctk.CTk):
         self.minsize(660, 480)
 
         self.cfg = load_config(CONFIG_PATH)
-        self.store = ScanStore(PENDING_PATH, HISTORY_CSV_PATH)
+        self.store = ScanStore(PENDING_PATH, HISTORY_CSV_PATH, SEND_LOG_PATH)
         self.inventory: InventoryMaster
         self.inventory, self._inventory_status = load_inventory_from_dir(BASE_DIR)
         self.browser_sender = BrowserGasSender()
         self.input_classifier = ScanInputClassifier()
         self._is_sending = False
         self._auto_submit_after_id: str | None = None
-        self._sync_dialog: ctk.CTkToplevel | None = None
         self._sending_records: list[ScanRecord] = []
         self._current_locations: list[str] = sort_names_ascending(self.cfg.locations or ["倉庫A"])
         self._location_menu: tk.Menu | None = None
@@ -379,13 +579,23 @@ class BarcodeScannerApp(ctk.CTk):
 
         ctk.CTkButton(
             table_header,
+            text="送信リストから復旧",
+            width=136,
+            height=28,
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            command=self._open_restore_dialog,
+        ).grid(row=0, column=1, padx=(0, 8))
+
+        ctk.CTkButton(
+            table_header,
             text="選択行を削除",
             width=110,
             height=28,
             fg_color="#64748B",
             hover_color="#475569",
             command=self._delete_selected,
-        ).grid(row=0, column=1, padx=(0, 8))
+        ).grid(row=0, column=2, padx=(0, 8))
 
         ctk.CTkButton(
             table_header,
@@ -395,7 +605,7 @@ class BarcodeScannerApp(ctk.CTk):
             fg_color="#DC2626",
             hover_color="#B91C1C",
             command=self._clear_all,
-        ).grid(row=0, column=2)
+        ).grid(row=0, column=3)
 
         style = ttk.Style()
         style.configure("Scan.Treeview", font=("Yu Gothic UI", 11), rowheight=28)
@@ -444,6 +654,17 @@ class BarcodeScannerApp(ctk.CTk):
         )
         self.feedback_label.grid(row=0, column=0, padx=(4, 12), sticky="ew")
 
+        self.cancel_send_btn = ctk.CTkButton(
+            footer,
+            text="送信中止",
+            width=88,
+            height=42,
+            font=("Yu Gothic UI", 12, "bold"),
+            fg_color="#64748B",
+            hover_color="#475569",
+            command=self._on_sync_cancel,
+        )
+
         self.send_btn = ctk.CTkButton(
             footer,
             text="ブラウザ経由でGASへ一括送信",
@@ -454,7 +675,7 @@ class BarcodeScannerApp(ctk.CTk):
             hover_color="#15803D",
             command=self._on_send_clicked,
         )
-        self.send_btn.grid(row=0, column=1, sticky="e")
+        self.send_btn.grid(row=0, column=2, sticky="e")
 
     def _focus_scan_entry(self) -> None:
         self.scan_entry.focus_set()
@@ -727,12 +948,32 @@ class BarcodeScannerApp(ctk.CTk):
         self.browser_sender.close()
         self.destroy()
 
+    def _open_restore_dialog(self) -> None:
+        batches = self.store.load_send_batches()
+        if not batches:
+            self._set_feedback("復旧可能な送信履歴がありません。", "#475569")
+            self._focus_scan_entry()
+            return
+        SendHistoryRestoreDialog(self, batches)
+
+    def restore_from_history(self, records: list[ScanRecord]) -> None:
+        restored, skipped = self.store.restore_records(records)
+        self._refresh_table()
+        if restored > 0:
+            msg = f"送信リストから {restored} 件を未送信リストへ復旧しました。"
+            if skipped > 0:
+                msg += f"（重複 {skipped} 件スキップ）"
+            self._set_feedback(msg, "#2563EB")
+        else:
+            self._set_feedback(f"すべて未送信リストに登録済みでした（重複 {skipped} 件）。", "#D97706")
+        self._focus_scan_entry()
+
     def _on_send_clicked(self) -> None:
         if self._is_sending:
             return
         records = self.store.records
         if not records:
-            messagebox.showinfo("情報", "送信対象のデータがありません。")
+            self._set_feedback("送信対象のデータがありません。", "#475569")
             self._focus_scan_entry()
             return
         if not self.cfg.gas_url:
@@ -745,8 +986,9 @@ class BarcodeScannerApp(ctk.CTk):
 
         self._is_sending = True
         self._sending_records = list(records)
-        self.send_btn.configure(state="disabled", text="ブラウザ送信中...")
-        self._set_feedback(f"ブラウザ経由で {len(records)} 件を送信中...", "#2563EB")
+        self.send_btn.configure(state="disabled", text=f"送信中 ({len(records)}件)...")
+        self.cancel_send_btn.grid(row=0, column=1, padx=(0, 8), sticky="e")
+        self._set_feedback(f"バックグラウンドで {len(records)} 件を送信中...（そのまま次のスキャンができます）", "#2563EB")
 
         started, msg = self.browser_sender.start(
             gas_url=self.cfg.gas_url,
@@ -755,107 +997,57 @@ class BarcodeScannerApp(ctk.CTk):
             open_browser=True,
         )
         if not started:
+            failed_records = list(self._sending_records)
             self._is_sending = False
+            self._sending_records = []
+            self.cancel_send_btn.grid_forget()
             self.send_btn.configure(state="normal", text="ブラウザ経由でGASへ一括送信")
-            self._set_feedback(msg, "#DC2626")
-            messagebox.showerror("送信エラー", msg)
+            self.store.append_send_batch("failed", msg, failed_records)
+            _play_beep("alert")
+            self._set_feedback(f"送信失敗: {msg}", "#DC2626")
             self._focus_scan_entry()
             return
 
-        self._open_sync_wait_dialog(len(records))
-
-    def _open_sync_wait_dialog(self, count: int) -> None:
-        dialog = ctk.CTkToplevel(self)
-        dialog.title("ブラウザ送信待機")
-        dialog.geometry("460x190")
-        dialog.resizable(False, False)
-        dialog.transient(self)
-        dialog.grab_set()
-        dialog.protocol("WM_DELETE_WINDOW", self._on_sync_cancel)
-        self._sync_dialog = dialog
-
-        ctk.CTkLabel(
-            dialog,
-            text=f"既定ブラウザで {count} 件の送信画面を開きました。",
-            font=("Yu Gothic UI", 14, "bold"),
-        ).pack(padx=18, pady=(18, 6))
-
-        ctk.CTkLabel(
-            dialog,
-            text="ブラウザ上で送信が完了すると自動でリストが更新されます。\n"
-            "自動反映されない場合は、ブラウザで完了を確認後に下のボタンを押してください。",
-            font=("Yu Gothic UI", 12),
-            justify="left",
-            wraplength=420,
-        ).pack(padx=18, pady=(0, 14))
-
-        btn_row = ctk.CTkFrame(dialog, fg_color="transparent")
-        btn_row.pack(padx=18, pady=(0, 14), fill="x")
-
-        ctk.CTkButton(
-            btn_row,
-            text="キャンセル（データ保持）",
-            fg_color="#64748B",
-            hover_color="#475569",
-            command=self._on_sync_cancel,
-        ).pack(side="left")
-
-        ctk.CTkButton(
-            btn_row,
-            text="送信完了を確認（リストクリア）",
-            fg_color="#16A34A",
-            hover_color="#15803D",
-            command=self._on_sync_manual_confirm,
-        ).pack(side="right")
-
-    def _close_sync_dialog(self) -> None:
-        if self._sync_dialog is not None:
-            try:
-                self._sync_dialog.destroy()
-            except tk.TclError:
-                pass
-            self._sync_dialog = None
+        # 待機ポップアップは出さず、即座に次のスキャンができるようフォーカスを戻す
+        self._focus_scan_entry()
 
     def _on_browser_callback(self, ok: bool, msg: str) -> None:
         self.after(0, self._on_send_finished, ok, msg, list(self._sending_records))
 
-    def _on_sync_manual_confirm(self) -> None:
-        records = list(self._sending_records)
-        self._on_send_finished(True, f"GASへ {len(records)} 件を送信完了（手動確認）。", records)
-
     def _on_sync_cancel(self) -> None:
         if not self._is_sending:
-            self._close_sync_dialog()
             return
+        cancelled_records = list(self._sending_records)
         self.browser_sender.close()
-        self._close_sync_dialog()
         self._is_sending = False
         self._sending_records = []
+        self.cancel_send_btn.grid_forget()
         self.send_btn.configure(state="normal", text="ブラウザ経由でGASへ一括送信")
-        self._set_feedback("送信待機をキャンセルしました（データは保持されています）。", "#475569")
+        self.store.append_send_batch("cancelled", "ユーザーにより送信中止", cancelled_records)
+        self._set_feedback("バックグラウンド送信を中止しました（データは未送信リストに保持されています）。", "#475569")
         self._focus_scan_entry()
 
     def _on_send_finished(self, ok: bool, msg: str, sent_records: list[ScanRecord]) -> None:
         if not self._is_sending:
             return
         self.browser_sender.close()
-        self._close_sync_dialog()
         self._is_sending = False
         self._sending_records = []
+        self.cancel_send_btn.grid_forget()
         self.send_btn.configure(state="normal", text="ブラウザ経由でGASへ一括送信")
 
+        sent_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if ok:
-            sent_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self.store.append_history_csv(sent_records, sent_at)
-            sent_codes = {r.barcode for r in sent_records}
-            self.store.remove_by_barcodes(sent_codes)
+            self.store.append_send_batch("success", msg, sent_records, sent_at)
+            self.store.remove_exact_records(sent_records)
             self._refresh_table()
             _play_beep("sent")
-            self._set_feedback(msg, "#16A34A")
-            messagebox.showinfo("送信完了", msg)
+            self._set_feedback(f"{msg}（送信済み分をリストから自動削除しました）", "#16A34A")
         else:
-            self._set_feedback(msg, "#DC2626")
-            messagebox.showerror("送信エラー", msg)
+            self.store.append_send_batch("failed", msg, sent_records, sent_at)
+            _play_beep("alert")
+            self._set_feedback(f"送信失敗: {msg}（未送信リストは保持されています）", "#DC2626")
 
         self._focus_scan_entry()
 

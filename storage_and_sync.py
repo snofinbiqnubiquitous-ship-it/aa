@@ -34,6 +34,17 @@ class ScanRecord:
 
 
 @dataclass
+class SendBatchRecord:
+    """GAS送信1回分（成功・失敗・中止）の履歴バッチ。"""
+
+    batch_id: str
+    attempted_at: str
+    status: str  # "success" | "failed" | "cancelled"
+    message: str
+    records: list[ScanRecord]
+
+
+@dataclass
 class AppConfig:
     """アプリ設定。"""
 
@@ -98,9 +109,15 @@ class ScanStore:
     未送信バーコードリストのユニーク管理およびローカルJSON永続化を行うクラス。
     """
 
-    def __init__(self, pending_path: Path, history_csv_path: Path) -> None:
+    def __init__(
+        self,
+        pending_path: Path,
+        history_csv_path: Path,
+        send_log_path: Path | None = None,
+    ) -> None:
         self.pending_path = pending_path
         self.history_csv_path = history_csv_path
+        self.send_log_path = send_log_path or history_csv_path.with_name("send_batches.json")
         self._records: list[ScanRecord] = []
         self._code_set: set[str] = set()
         self.load_pending()
@@ -188,6 +205,43 @@ class ScanStore:
             self._save_pending()
         return removed
 
+    def remove_exact_records(self, sent_records: list[ScanRecord]) -> int:
+        """送信スナップショットと一致する(barcode, scanned_at)のみをリストから削除する。"""
+        sent_keys = {(r.barcode, r.scanned_at) for r in sent_records}
+        before = len(self._records)
+        self._records = [r for r in self._records if (r.barcode, r.scanned_at) not in sent_keys]
+        self._code_set = {r.barcode for r in self._records}
+        removed = before - len(self._records)
+        if removed > 0:
+            self._save_pending()
+        return removed
+
+    def restore_records(self, records: list[ScanRecord]) -> tuple[int, int]:
+        """送信リストから指定レコードを未送信リストへ復旧する。(復旧件数, 重複スキップ件数)を返す。"""
+        restored = 0
+        skipped = 0
+        for rec in records:
+            code = normalize_barcode(rec.barcode)
+            if not code:
+                continue
+            if code in self._code_set:
+                skipped += 1
+                continue
+            restored_rec = ScanRecord(
+                scanned_at=rec.scanned_at,
+                barcode=code,
+                operator=rec.operator,
+                location=rec.location,
+                inventory_location=rec.inventory_location,
+                memo=rec.memo,
+            )
+            self._records.append(restored_rec)
+            self._code_set.add(code)
+            restored += 1
+        if restored > 0:
+            self._save_pending()
+        return restored, skipped
+
     def clear(self) -> None:
         """未送信リストを全件クリアする。"""
         self._records.clear()
@@ -219,6 +273,124 @@ class ScanStore:
                     for r in sent_records
                 ]
             )
+
+    def append_send_batch(
+        self,
+        status: str,
+        message: str,
+        records: list[ScanRecord],
+        attempted_at: str | None = None,
+        max_batches: int = 50,
+    ) -> SendBatchRecord:
+        """送信バッチ履歴（成功/失敗/中止）をローカルJSONへ追記する。"""
+        timestamp = attempted_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        batch = SendBatchRecord(
+            batch_id=secrets.token_hex(6),
+            attempted_at=timestamp,
+            status=status,
+            message=message,
+            records=[
+                ScanRecord(
+                    scanned_at=r.scanned_at,
+                    barcode=r.barcode,
+                    operator=r.operator,
+                    location=r.location,
+                    inventory_location=r.inventory_location,
+                    memo=r.memo,
+                )
+                for r in records
+            ],
+        )
+        batches = self._load_send_log_only()
+        batches.insert(0, batch)
+        batches = batches[:max_batches]
+
+        tmp_path = self.send_log_path.with_suffix(".json.tmp")
+        with tmp_path.open("w", encoding="utf-8") as f:
+            json.dump([asdict(b) for b in batches], f, ensure_ascii=False, indent=2)
+        tmp_path.replace(self.send_log_path)
+        return batch
+
+    def _load_send_log_only(self) -> list[SendBatchRecord]:
+        if not self.send_log_path.exists():
+            return []
+        try:
+            with self.send_log_path.open("r", encoding="utf-8") as f:
+                raw_list = json.load(f)
+        except Exception:
+            return []
+
+        batches: list[SendBatchRecord] = []
+        for item in raw_list:
+            recs: list[ScanRecord] = []
+            for r in item.get("records", []):
+                code = normalize_barcode(str(r.get("barcode", "")))
+                if not code:
+                    continue
+                recs.append(
+                    ScanRecord(
+                        scanned_at=str(r.get("scanned_at", "")),
+                        barcode=code,
+                        operator=str(r.get("operator", "")),
+                        location=str(r.get("location", "")),
+                        inventory_location=str(r.get("inventory_location", "")),
+                        memo=str(r.get("memo", "")),
+                    )
+                )
+            if not recs:
+                continue
+            batches.append(
+                SendBatchRecord(
+                    batch_id=str(item.get("batch_id", "")),
+                    attempted_at=str(item.get("attempted_at", "")),
+                    status=str(item.get("status", "success")),
+                    message=str(item.get("message", "")),
+                    records=recs,
+                )
+            )
+        return batches
+
+    def load_send_batches(self) -> list[SendBatchRecord]:
+        """送信リスト履歴（JSON優先、未作成時はsent_history.csvから構築）を新しい順で返す。"""
+        batches = self._load_send_log_only()
+        if batches:
+            return batches
+        if not self.history_csv_path.exists():
+            return []
+
+        grouped: dict[str, list[ScanRecord]] = {}
+        try:
+            with self.history_csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    code = normalize_barcode(str(row.get("バーコード", "")))
+                    if not code:
+                        continue
+                    sent_at = str(row.get("送信日時", "")).strip() or "履歴"
+                    rec = ScanRecord(
+                        scanned_at=str(row.get("読み取り日時", "")),
+                        barcode=code,
+                        operator=str(row.get("担当者", "")),
+                        location=str(row.get("ロケーション", "")),
+                        inventory_location=str(row.get("在庫場所(G列)", "")),
+                        memo=str(row.get("メモ", "")),
+                    )
+                    grouped.setdefault(sent_at, []).append(rec)
+        except Exception:
+            return []
+
+        result: list[SendBatchRecord] = []
+        for sent_at, recs in sorted(grouped.items(), key=lambda x: x[0], reverse=True):
+            result.append(
+                SendBatchRecord(
+                    batch_id=f"csv_{sent_at}",
+                    attempted_at=sent_at,
+                    status="success",
+                    message=f"GASへ {len(recs)} 件を送信済み",
+                    records=recs,
+                )
+            )
+        return result
 
 
 def send_records_to_gas(
